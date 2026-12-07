@@ -1,0 +1,817 @@
+#!/usr/bin/env python3
+"""agyo - Stateful interactive & stdout-friendly wrapper for Antigravity CLI (agy).
+
+Examples:
+  agyo "explain git rebase"            # Print mode (stdout), stays in active session
+  agyo "give a 1-line summary"         # Continues active session automatically
+  git diff | agyo "write commit msg"   # Piped stdin + prompt -> stdout
+  agyo                                 # Interactive TUI on /dev/tty -> last answer on stdout
+  agyo -i "draft a regex" | pbcopy     # Interactive TUI with initial prompt -> stdout
+  agyo --fresh                         # Clear active session (next call starts fresh)
+  agyo -f "new topic"                  # Start fresh immediately in active session
+  agyo -session 2                      # Switch active session to '2' for future calls
+  agyo -session 2 "continue task 2"    # Switch to session '2' and run immediately
+  agyo --last                          # Print last answer of active session to stdout
+  agyo --sessions                      # List all saved sessions
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+# Value-taking flags belonging to `agy` itself so passthrough parsing doesn't
+# mistake their values for positional prompt arguments.
+AGY_VALUE_FLAGS = {
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "-r",
+    "--resume",
+    "--effort",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--output-format",
+    "--print-timeout",
+    "--project",
+    "--settings",
+}
+
+AGY_BOOL_FLAGS = {
+    "-c",
+    "--continue",
+    "--dangerously-skip-permissions",
+    "--disable-slash-commands",
+    "--new-project",
+    "--remote-agent",
+    "--remote-control",
+    "--sandbox",
+}
+
+DEFAULT_EXTRACT_PROMPT = (
+    "Output ONLY the final answer/result from our conversation verbatim, "
+    "with no extra commentary, preamble, or markdown framing unless part of the result."
+)
+
+HELP_TEXT = """\
+Usage: agyo [agyo options] [agy options] [prompt...]
+
+Stateful wrapper around `agy` that persists sessions across invocations and
+supports both headless stdout calls and interactive TUI sessions on /dev/tty
+that emit the final answer cleanly to stdout on exit.
+
+Modes (Hybrid):
+  agyo "prompt"              Run in print mode (stdout), continuing active session
+  cmd | agyo ["prompt"]      Pipe stdin into print mode (stdout)
+  agyo                       Open interactive TUI on /dev/tty, print last answer on exit
+  agyo -i ["prompt"]         Open interactive TUI with optional initial prompt -> stdout
+  cmd | agyo -i ["prompt"]   Pipe stdin as initial prompt in interactive TUI -> stdout
+
+Session options:
+  -s, --session, -session NAME   Switch active session to NAME (persists for future calls)
+  -f, --fresh                    Clear the active session (next or current run starts fresh)
+  --sessions, --list-sessions    List all saved sessions
+  --status                       Show the active session and its conversation ID
+  --delete-session NAME          Remove a saved session from agyo's state
+
+Output options:
+  -i, --interactive              Force interactive TUI mode (on /dev/tty -> stdout)
+  -p, --print                    Force non-interactive print mode
+  --last [N]                     Print last (or Nth from last) assistant answer without running agy
+  --all                          With interactive mode or --last, print all assistant answers
+  --extract[=INSTRUCTION]        After interactive TUI exits, run a follow-up `agy -p` cleanup pass
+  -q, --no-stdout                In interactive mode, skip printing the final answer to stdout
+  -h, --help                     Show this help
+
+All unrecognized `agy` flags (e.g. --model, --effort, --mode, --sandbox, --add-dir,
+--output-format, --json-schema) are forwarded directly to `agy`.
+
+Environment:
+  AGYO_BIN        Path to `agy` executable (default: agy)
+  AGYO_STATE_FILE Path to state JSON (default: ~/.config/agyo/state.json)
+  AGYO_BRAIN_DIR  Path to agy brain dir (default: ~/.gemini/antigravity-cli/brain)
+"""
+
+
+def get_agy_bin() -> str:
+    return os.environ.get("AGYO_BIN", "agy")
+
+
+def get_state_path() -> Path:
+    override = os.environ.get("AGYO_STATE_FILE")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "agyo" / "state.json"
+
+
+def get_brain_dir() -> Path:
+    override = os.environ.get("AGYO_BRAIN_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".gemini" / "antigravity-cli" / "brain"
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_state() -> dict[str, Any]:
+    path = get_state_path()
+    if not path.exists():
+        return {"active_session": "default", "sessions": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid state")
+        data.setdefault("active_session", "default")
+        data.setdefault("sessions", {})
+        if not isinstance(data["sessions"], dict):
+            data["sessions"] = {}
+        return data
+    except Exception as exc:
+        eprint(f"agyo: warning: failed to read {path} ({exc}); starting with empty state")
+        return {"active_session": "default", "sessions": {}}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    path = get_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def eprint(msg: str) -> None:
+    sys.stderr.write(msg + "\n")
+    sys.stderr.flush()
+
+
+def write_answer(text: str) -> None:
+    if not text:
+        return
+    sys.stdout.write(text)
+    if not text.endswith("\n"):
+        sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def parse_conv_id_from_log(log_path: Path) -> str | None:
+    """Extract the most recently active conversation UUID from an agy log file."""
+    if not log_path.exists():
+        return None
+    try:
+        content = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    # Prefer explicit user-message events (handles /new or conversation switches in TUI).
+    primary_patterns = [
+        rf"(?:Sending|Forwarding) user message to conversation ({UUID_RE})",
+        rf"Print mode: conversation=({UUID_RE})",
+    ]
+    for pat in primary_patterns:
+        matches = re.findall(pat, content)
+        if matches:
+            return matches[-1]
+
+    fallback_patterns = [
+        rf"Created conversation ({UUID_RE})",
+        rf"Streaming conversation ({UUID_RE})",
+        rf"GetConversationDetail: found conversation ({UUID_RE})",
+    ]
+    for pat in fallback_patterns:
+        matches = re.findall(pat, content)
+        if matches:
+            return matches[-1]
+
+    return None
+
+
+def find_transcript_path(conv_id: str) -> Path | None:
+    logs_dir = get_brain_dir() / conv_id / ".system_generated" / "logs"
+    full = logs_dir / "transcript_full.jsonl"
+    if full.exists():
+        return full
+    compact = logs_dir / "transcript.jsonl"
+    if compact.exists():
+        return compact
+    return None
+
+
+def read_assistant_messages(conv_id: str) -> list[tuple[int, str]]:
+    """Return list of (step_index, content) for assistant replies in a conversation."""
+    path = find_transcript_path(conv_id)
+    if path is None:
+        return []
+    messages: list[tuple[int, str]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line_no, raw in enumerate(f):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("source") != "MODEL":
+                    continue
+                if entry.get("type") != "PLANNER_RESPONSE":
+                    continue
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    step_idx = entry.get("step_index")
+                    if not isinstance(step_idx, int):
+                        step_idx = line_no
+                    messages.append((step_idx, content))
+    except OSError:
+        return []
+    return messages
+
+
+def wait_for_new_messages(
+    conv_id: str,
+    prev_last_step: int | None,
+    timeout_sec: float = 1.5,
+) -> list[tuple[int, str]]:
+    """Poll briefly in case agy is still flushing the transcript on exit."""
+    deadline = time.monotonic() + timeout_sec
+    latest = read_assistant_messages(conv_id)
+    while time.monotonic() < deadline:
+        if latest and (prev_last_step is None or latest[-1][0] > prev_last_step):
+            return latest
+        time.sleep(0.05)
+        latest = read_assistant_messages(conv_id)
+    return latest
+
+
+def has_flag(args: list[str], names: set[str]) -> bool:
+    for arg in args:
+        if arg in names:
+            return True
+        for name in names:
+            if arg.startswith(name + "="):
+                return True
+    return False
+
+
+def get_flag_value(args: list[str], names: set[str]) -> str | None:
+    for i, arg in enumerate(args):
+        if arg in names and i + 1 < len(args):
+            return args[i + 1]
+        for name in names:
+            prefix = name + "="
+            if arg.startswith(prefix):
+                return arg[len(prefix):]
+    return None
+
+
+def parse_args(argv: list[str]) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "session": None,
+        "fresh": False,
+        "list_sessions": False,
+        "status": False,
+        "delete_session": None,
+        "interactive": False,
+        "force_print": False,
+        "last": None,  # None | int (1 = last, 2 = 2nd from last, ...)
+        "all": False,
+        "extract": None,  # None | str
+        "no_stdout": False,
+        "help": False,
+        "agy_args": [],
+        "prompt_parts": [],
+    }
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+
+        if arg == "--":
+            opts["agy_args"].extend(argv[i + 1 :])
+            break
+
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+            i += 1
+            continue
+
+        if arg in ("-f", "--fresh"):
+            opts["fresh"] = True
+            i += 1
+            continue
+
+        if arg in ("-s", "--session", "-session"):
+            if i + 1 >= n:
+                eprint(f"agyo: {arg} requires a session name")
+                sys.exit(2)
+            opts["session"] = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--session=") or arg.startswith("-session=") or arg.startswith("-s="):
+            opts["session"] = arg.split("=", 1)[1]
+            if not opts["session"]:
+                eprint("agyo: session name cannot be empty")
+                sys.exit(2)
+            i += 1
+            continue
+
+        if arg in ("--sessions", "--list-sessions"):
+            opts["list_sessions"] = True
+            i += 1
+            continue
+
+        if arg == "--status":
+            opts["status"] = True
+            i += 1
+            continue
+
+        if arg == "--delete-session":
+            if i + 1 >= n:
+                eprint("agyo: --delete-session requires a session name")
+                sys.exit(2)
+            opts["delete_session"] = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--delete-session="):
+            opts["delete_session"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+
+        if arg in ("-i", "--interactive", "--prompt-interactive"):
+            opts["interactive"] = True
+            i += 1
+            continue
+
+        if arg in ("-p", "--print", "--prompt"):
+            opts["force_print"] = True
+            i += 1
+            continue
+
+        if arg == "--last":
+            if i + 1 < n and argv[i + 1].isdigit():
+                opts["last"] = max(1, int(argv[i + 1]))
+                i += 2
+            else:
+                opts["last"] = 1
+                i += 1
+            continue
+
+        if arg.startswith("--last="):
+            val = arg.split("=", 1)[1]
+            if not val.isdigit():
+                eprint(f"agyo: --last expects a positive integer, got {val!r}")
+                sys.exit(2)
+            opts["last"] = max(1, int(val))
+            i += 1
+            continue
+
+        if arg == "--all":
+            opts["all"] = True
+            i += 1
+            continue
+
+        if arg == "--extract":
+            opts["extract"] = DEFAULT_EXTRACT_PROMPT
+            i += 1
+            continue
+
+        if arg.startswith("--extract="):
+            val = arg.split("=", 1)[1]
+            opts["extract"] = val if val else DEFAULT_EXTRACT_PROMPT
+            i += 1
+            continue
+
+        if arg in ("-q", "--no-stdout"):
+            opts["no_stdout"] = True
+            i += 1
+            continue
+
+        # Known agy value-taking flags
+        if arg in AGY_VALUE_FLAGS:
+            opts["agy_args"].append(arg)
+            if i + 1 < n:
+                opts["agy_args"].append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+
+        # Known agy boolean flags or any --flag=value passthrough
+        if arg in AGY_BOOL_FLAGS or (arg.startswith("-") and "=" in arg):
+            opts["agy_args"].append(arg)
+            i += 1
+            continue
+
+        # Unknown flag starting with '-': forward to agy
+        if arg.startswith("-") and arg != "-":
+            opts["agy_args"].append(arg)
+            i += 1
+            continue
+
+        # Positional argument -> part of prompt
+        opts["prompt_parts"].append(arg)
+        i += 1
+
+    return opts
+
+
+def build_prompt(prompt_parts: list[str], piped_stdin: str | None) -> str | None:
+    text_prompt = " ".join(prompt_parts).strip() if prompt_parts else ""
+    if text_prompt and piped_stdin:
+        return f"{text_prompt}\n\n{piped_stdin}"
+    if text_prompt:
+        return text_prompt
+    if piped_stdin:
+        return piped_stdin
+    return None
+
+
+def cmd_list_sessions(state: dict[str, Any]) -> int:
+    active = state.get("active_session", "default")
+    sessions: dict[str, Any] = state.get("sessions", {})
+    names = sorted(set(sessions.keys()) | {active})
+    for name in names:
+        marker = "*" if name == active else " "
+        info = sessions.get(name) or {}
+        conv_id = info.get("conversation_id") or "(new)"
+        updated = info.get("updated_at") or ""
+        suffix = f"  {updated}" if updated else ""
+        print(f"{marker} {name}\t{conv_id}{suffix}")
+    return 0
+
+
+def cmd_status(state: dict[str, Any]) -> int:
+    active = state.get("active_session", "default")
+    info = state.get("sessions", {}).get(active) or {}
+    conv_id = info.get("conversation_id") or "(new)"
+    print(f"session: {active}")
+    print(f"conversation: {conv_id}")
+    if info.get("updated_at"):
+        print(f"updated: {info['updated_at']}")
+    return 0
+
+
+def cmd_last(state: dict[str, Any], session_name: str, nth: int, show_all: bool) -> int:
+    info = state.get("sessions", {}).get(session_name) or {}
+    conv_id = info.get("conversation_id")
+    if not conv_id:
+        eprint(f"agyo: session '{session_name}' has no conversation yet")
+        return 1
+    msgs = read_assistant_messages(conv_id)
+    if not msgs:
+        eprint(f"agyo: no assistant messages found for session '{session_name}' ({conv_id})")
+        return 1
+    if show_all:
+        write_answer("\n\n---\n\n".join(content for _, content in msgs))
+        return 0
+    if nth > len(msgs):
+        eprint(f"agyo: session '{session_name}' only has {len(msgs)} assistant message(s)")
+        return 1
+    write_answer(msgs[-nth][1])
+    return 0
+
+
+def update_session_conv(state: dict[str, Any], session_name: str, conv_id: str | None) -> None:
+    if not conv_id:
+        return
+    state.setdefault("sessions", {})[session_name] = {
+        "conversation_id": conv_id,
+        "updated_at": now_iso(),
+    }
+    state["active_session"] = session_name
+    save_state(state)
+
+
+def run_print_mode(
+    state: dict[str, Any],
+    session_name: str,
+    existing_conv_id: str | None,
+    prompt: str,
+    agy_args: list[str],
+) -> int:
+    user_set_output_fmt = has_flag(agy_args, {"--output-format"})
+    user_set_conv = has_flag(agy_args, {"-r", "--conversation", "--resume", "-c", "--continue"})
+    user_log_file = get_flag_value(agy_args, {"--log-file"})
+
+    tmp_log_path: Path | None = None
+    if not user_log_file:
+        fd, tmp_name = tempfile.mkstemp(prefix="agyo-", suffix=".log")
+        os.close(fd)
+        tmp_log_path = Path(tmp_name)
+
+    cmd = [get_agy_bin(), "-p", prompt]
+    if existing_conv_id and not user_set_conv:
+        cmd.extend(["--conversation", existing_conv_id])
+    if not user_set_output_fmt:
+        cmd.extend(["--output-format", "json"])
+    if tmp_log_path is not None:
+        cmd.extend(["--log-file", str(tmp_log_path)])
+    cmd.extend(agy_args)
+
+    try:
+        if user_set_output_fmt:
+            # Stream stdout/stderr directly to user; recover conv_id from log file.
+            proc = subprocess.run(cmd)
+            log_to_read = Path(user_log_file).expanduser() if user_log_file else tmp_log_path
+            conv_id = parse_conv_id_from_log(log_to_read) if log_to_read else None
+            update_session_conv(state, session_name, conv_id or existing_conv_id)
+            return proc.returncode
+
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        raw_out = proc.stdout or ""
+        conv_id: str | None = None
+        response_text: str | None = None
+
+        # Parse JSON output (last JSON line if extra output preceded it).
+        parsed: dict[str, Any] | None = None
+        stripped = raw_out.strip()
+        if stripped:
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                for line in reversed(stripped.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{") and line.endswith("}"):
+                        try:
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                parsed = obj
+                                break
+                        except json.JSONDecodeError:
+                            continue
+
+        if parsed is not None:
+            cid = parsed.get("conversation_id")
+            if isinstance(cid, str) and cid:
+                conv_id = cid
+            resp = parsed.get("response")
+            if isinstance(resp, str):
+                response_text = resp
+
+        if not conv_id:
+            log_to_read = Path(user_log_file).expanduser() if user_log_file else tmp_log_path
+            if log_to_read:
+                conv_id = parse_conv_id_from_log(log_to_read)
+
+        update_session_conv(state, session_name, conv_id or existing_conv_id)
+
+        if response_text is not None:
+            write_answer(response_text)
+        elif raw_out:
+            write_answer(raw_out)
+
+        return proc.returncode
+    finally:
+        if tmp_log_path is not None:
+            try:
+                tmp_log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def run_interactive_mode(
+    state: dict[str, Any],
+    session_name: str,
+    existing_conv_id: str | None,
+    initial_prompt: str | None,
+    agy_args: list[str],
+    extract_prompt: str | None,
+    show_all: bool,
+    no_stdout: bool,
+) -> int:
+    user_set_conv = has_flag(agy_args, {"-r", "--conversation", "--resume", "-c", "--continue"})
+    user_log_file = get_flag_value(agy_args, {"--log-file"})
+
+    prev_last_step: int | None = None
+    if existing_conv_id and not user_set_conv:
+        prev_msgs = read_assistant_messages(existing_conv_id)
+        if prev_msgs:
+            prev_last_step = prev_msgs[-1][0]
+
+    tmp_log_path: Path | None = None
+    if not user_log_file:
+        fd, tmp_name = tempfile.mkstemp(prefix="agyo-", suffix=".log")
+        os.close(fd)
+        tmp_log_path = Path(tmp_name)
+
+    cmd = [get_agy_bin()]
+    if existing_conv_id and not user_set_conv:
+        cmd.extend(["--conversation", existing_conv_id])
+    if initial_prompt:
+        cmd.extend(["-i", initial_prompt])
+    if tmp_log_path is not None:
+        cmd.extend(["--log-file", str(tmp_log_path)])
+    cmd.extend(agy_args)
+
+    try:
+        tty_path = os.environ.get("AGYO_TTY", "/dev/tty")
+        try:
+            tty_in = open(tty_path, "rb")
+            tty_out = open(tty_path, "wb")
+        except OSError as exc:
+            eprint(f"agyo: cannot open {tty_path} for interactive mode: {exc}")
+            return 1
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        try:
+            # Let the interactive agy TUI handle Ctrl+C without killing agyo.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            proc = subprocess.run(cmd, stdin=tty_in, stdout=tty_out, stderr=tty_out)
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            tty_in.close()
+            tty_out.close()
+
+        log_to_read = Path(user_log_file).expanduser() if user_log_file else tmp_log_path
+        conv_id = parse_conv_id_from_log(log_to_read) if log_to_read else None
+        if not conv_id:
+            conv_id = existing_conv_id
+
+        if conv_id:
+            update_session_conv(state, session_name, conv_id)
+
+        if no_stdout:
+            return proc.returncode
+
+        if not conv_id:
+            eprint("agyo: no conversation was created during interactive session")
+            return proc.returncode if proc.returncode != 0 else 1
+
+        if extract_prompt is not None:
+            return run_print_mode(
+                state=state,
+                session_name=session_name,
+                existing_conv_id=conv_id,
+                prompt=extract_prompt,
+                agy_args=[],
+            )
+
+        # If the user switched to a different conversation inside the TUI,
+        # don't compare step indices against the previous conversation.
+        effective_prev_step = prev_last_step if conv_id == existing_conv_id else None
+        msgs = wait_for_new_messages(conv_id, effective_prev_step)
+
+        if not msgs:
+            eprint("agyo: no assistant response found in session")
+            return proc.returncode if proc.returncode != 0 else 1
+
+        new_msgs = (
+            [m for m in msgs if m[0] > effective_prev_step]
+            if effective_prev_step is not None
+            else msgs
+        )
+        if not new_msgs:
+            eprint("agyo: no new assistant response produced (use `agyo --last` to reprint the previous answer)")
+            return proc.returncode if proc.returncode != 0 else 1
+
+        if show_all:
+            write_answer("\n\n---\n\n".join(content for _, content in new_msgs))
+        else:
+            write_answer(new_msgs[-1][1])
+
+        return proc.returncode
+    finally:
+        if tmp_log_path is not None:
+            try:
+                tmp_log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def main(argv: list[str]) -> int:
+    opts = parse_args(argv)
+
+    if opts["help"]:
+        print(HELP_TEXT, end="")
+        return 0
+
+    state = load_state()
+
+    if opts["list_sessions"]:
+        return cmd_list_sessions(state)
+
+    if opts["delete_session"] is not None:
+        target = opts["delete_session"]
+        if target in state["sessions"]:
+            del state["sessions"][target]
+            if state.get("active_session") == target:
+                state["active_session"] = "default"
+            save_state(state)
+            eprint(f"agyo: deleted session '{target}'")
+            return 0
+        eprint(f"agyo: session '{target}' not found")
+        return 1
+
+    # Resolve target session (and persist active switch if --session was passed).
+    session_changed = False
+    if opts["session"] is not None:
+        session_name = opts["session"]
+        state["active_session"] = session_name
+        state.setdefault("sessions", {}).setdefault(session_name, {})
+        session_changed = True
+    else:
+        session_name = state.get("active_session", "default")
+
+    if opts["status"]:
+        if session_changed:
+            save_state(state)
+        return cmd_status(state)
+
+    if opts["fresh"]:
+        state.setdefault("sessions", {})[session_name] = {}
+        save_state(state)
+    elif session_changed:
+        save_state(state)
+
+    if opts["last"] is not None:
+        return cmd_last(state, session_name, opts["last"], opts["all"])
+
+    # Read piped stdin if stdin is not a TTY.
+    piped_stdin: str | None = None
+    if not sys.stdin.isatty():
+        data = sys.stdin.read()
+        if data:
+            piped_stdin = data
+
+    prompt = build_prompt(opts["prompt_parts"], piped_stdin)
+    has_work = bool(prompt) or opts["interactive"] or opts["force_print"]
+
+    # If user ran `agyo --session 2` or `agyo --fresh` with no prompt / -i / piped stdin,
+    # just confirm and exit without launching agy.
+    if not has_work and (session_changed or opts["fresh"]):
+        info = state.get("sessions", {}).get(session_name) or {}
+        conv_id = info.get("conversation_id")
+        if opts["fresh"] and session_changed:
+            eprint(f"agyo: switched to session '{session_name}' and cleared history")
+        elif opts["fresh"]:
+            eprint(f"agyo: cleared session '{session_name}'")
+        else:
+            detail = f"conv {conv_id[:8]}" if conv_id else "new"
+            eprint(f"agyo: switched to session '{session_name}' ({detail})")
+        return 0
+
+    existing_conv_id: str | None = (
+        state.get("sessions", {}).get(session_name, {}).get("conversation_id")
+    )
+
+    if opts["interactive"] or (prompt is None and not opts["force_print"]):
+        return run_interactive_mode(
+            state=state,
+            session_name=session_name,
+            existing_conv_id=existing_conv_id,
+            initial_prompt=prompt,
+            agy_args=opts["agy_args"],
+            extract_prompt=opts["extract"],
+            show_all=opts["all"],
+            no_stdout=opts["no_stdout"],
+        )
+
+    if prompt is None:
+        eprint("agyo: --print requires a prompt or piped stdin")
+        return 2
+
+    return run_print_mode(
+        state=state,
+        session_name=session_name,
+        existing_conv_id=existing_conv_id,
+        prompt=prompt,
+        agy_args=opts["agy_args"],
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
