@@ -165,11 +165,11 @@ def main():
         base_env["AGYO_BRAIN_DIR"] = str(brain_dir)
         base_env["AGYO_TTY"] = str(mock_tty)
 
-        # 1. First print call creates default session
-        r1 = run_agyo(["hello", "world"], base_env)
+        # 1. First print call creates default session (unquoted multi-word prompt)
+        r1 = run_agyo(["hello", "how", "are", "you"], base_env)
         assert r1.returncode == 0, r1.stderr
         assert r1.stdout.startswith("PRINT["), r1.stdout
-        assert "hello world" in r1.stdout
+        assert "hello how are you" in r1.stdout
         state1 = json.loads(state_file.read_text())
         assert state1["active_session"] == "default"
         conv_default_1 = state1["sessions"]["default"]["conversation_id"]
@@ -284,7 +284,22 @@ def main():
         assert state19["active_session"] == "default"
         assert "2" not in state19["sessions"]
 
-        print("ALL 16 TEST CASES PASSED!")
+        # 17. Unquoted prompt containing flag-like tokens (-f, -r, --rebase) isn't misinterpreted
+        r20 = run_agyo(["what", "does", "-f", "and", "-r", "and", "--rebase", "do"], base_env)
+        assert r20.returncode == 0, r20.stderr
+        assert "what does -f and -r and --rebase do" in r20.stdout, r20.stdout
+        assert "EXTRA=" not in r20.stdout, r20.stdout
+        # Confirm -f inside the prompt did NOT clear the active session
+        state20 = json.loads(state_file.read_text())
+        assert state20["sessions"]["default"]["conversation_id"] == conv_default_3
+
+        # 18. `--` ends option parsing so a prompt can even start with a dash
+        r21 = run_agyo(["--", "-la", "what", "does", "this", "mean"], base_env)
+        assert r21.returncode == 0, r21.stderr
+        assert "-la what does this mean" in r21.stdout, r21.stdout
+        assert "EXTRA=" not in r21.stdout, r21.stdout
+
+        print("ALL 18 TEST CASES PASSED!")
 
 
 if __name__ == "__main__":

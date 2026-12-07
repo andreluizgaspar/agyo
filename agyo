@@ -2,15 +2,15 @@
 """agyo - Stateful interactive & stdout-friendly wrapper for Antigravity CLI (agy).
 
 Examples:
-  agyo "explain git rebase"            # Print mode (stdout), stays in active session
-  agyo "give a 1-line summary"         # Continues active session automatically
-  git diff | agyo "write commit msg"   # Piped stdin + prompt -> stdout
+  agyo hello how are you               # Unquoted multi-word prompt -> stdout
+  agyo give a 1-line summary           # Continues active session automatically
+  git diff | agyo write a commit msg   # Piped stdin + prompt -> stdout
   agyo                                 # Interactive TUI on /dev/tty -> last answer on stdout
-  agyo -i "draft a regex" | pbcopy     # Interactive TUI with initial prompt -> stdout
+  agyo -i draft a regex | pbcopy       # Interactive TUI with initial prompt -> stdout
   agyo --fresh                         # Clear active session (next call starts fresh)
-  agyo -f "new topic"                  # Start fresh immediately in active session
+  agyo -f new topic                    # Start fresh immediately in active session
   agyo -session 2                      # Switch active session to '2' for future calls
-  agyo -session 2 "continue task 2"    # Switch to session '2' and run immediately
+  agyo -session 2 continue task 2      # Switch to session '2' and run immediately
   agyo --last                          # Print last answer of active session to stdout
   agyo --sessions                      # List all saved sessions
 """
@@ -75,11 +75,11 @@ supports both headless stdout calls and interactive TUI sessions on /dev/tty
 that emit the final answer cleanly to stdout on exit.
 
 Modes (Hybrid):
-  agyo "prompt"              Run in print mode (stdout), continuing active session
-  cmd | agyo ["prompt"]      Pipe stdin into print mode (stdout)
+  agyo hello how are you     Run in print mode (stdout), continuing active session (no quotes needed)
+  cmd | agyo [prompt...]     Pipe stdin into print mode (stdout)
   agyo                       Open interactive TUI on /dev/tty, print last answer on exit
-  agyo -i ["prompt"]         Open interactive TUI with optional initial prompt -> stdout
-  cmd | agyo -i ["prompt"]   Pipe stdin as initial prompt in interactive TUI -> stdout
+  agyo -i [prompt...]        Open interactive TUI with optional initial prompt -> stdout
+  cmd | agyo -i [prompt...]  Pipe stdin as initial prompt in interactive TUI -> stdout
 
 Session options:
   -s, --session, -session NAME   Switch active session to NAME (persists for future calls)
@@ -317,7 +317,8 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
         arg = argv[i]
 
         if arg == "--":
-            opts["agy_args"].extend(argv[i + 1 :])
+            # End of options: treat everything after `--` as prompt text.
+            opts["prompt_parts"].extend(argv[i + 1 :])
             break
 
         if arg in ("-h", "--help"):
@@ -440,9 +441,11 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
             i += 1
             continue
 
-        # Positional argument -> part of prompt
-        opts["prompt_parts"].append(arg)
-        i += 1
+        # First non-flag word starts the prompt: consume the rest verbatim so
+        # unquoted prompts containing flag-like tokens (e.g. `agyo what does -f do`)
+        # are not misinterpreted as agyo/agy options.
+        opts["prompt_parts"].extend(argv[i:])
+        break
 
     return opts
 

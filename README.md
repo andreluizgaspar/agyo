@@ -30,22 +30,29 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### 1. Stateful headless chat (stdout)
 
-The first time you run `agyo` with a prompt, it creates a new `agy` conversation under the `default` session. Every subsequent call automatically continues that conversation:
+You don't need quotes for multi-word messages—everything after the flags is joined automatically into your prompt. The first call creates a new `agy` conversation under the `default` session, and every subsequent call continues it:
 
 ```bash
-agyo "Remember the secret word MANGO and reply with READY"
+agyo hello how are you
+agyo remember the secret word MANGO and reply with READY
 # READY
 
-agyo "What was the secret word?"
+agyo what was the secret word
 # MANGO
+
+# Flag-like words inside your prompt are safe too (flags are only parsed before the prompt)
+agyo what does -f do in tail
+agyo -- -la what does this flag mean
 ```
+
+> **zsh tip:** zsh treats unquoted `?` and `*` as filename globs (so `agyo how are you?` may trigger `no matches found`). Add `alias agyo='noglob agyo'` to your `~/.zshrc` if you want to use `?` and `*` without quotes too.
 
 You can also pipe `stdin` directly into `agyo`, with or without an extra prompt:
 
 ```bash
-git diff | agyo "Write a concise conventional commit message"
-cat error.log | agyo "What is the root cause?"
-cat draft.md | agyo "Tighten the phrasing" > revised.md
+git diff | agyo write a concise conventional commit message
+cat error.log | agyo what is the root cause
+cat draft.md | agyo tighten the phrasing > revised.md
 ```
 
 ### 2. Interactive TUI → clean `stdout`
@@ -133,7 +140,7 @@ agyo --sandbox --mode auto -i "Run the test suite and fix failures"
 agyo --output-format stream-json "Stream raw NDJSON events"
 ```
 
-Use `--` if you want to stop `agyo` option parsing and forward everything after it directly to `agy`.
+Use `--` to explicitly end option parsing if your prompt itself starts with a `-` (e.g. `agyo -- -la what does this flag do`).
 
 ## CLI Reference
 
